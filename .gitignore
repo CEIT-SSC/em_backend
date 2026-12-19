@@ -27,6 +27,8 @@ staticfiles/ # Typically, you don't version control collected static files
 /static/*
 !/static/certificates/
 !/static/certificates/**
+!/static/email/
+!/static/email/**
 
 # PyCharm
 .idea/

@@ -133,31 +133,9 @@ def export_presentation_enrollments(modeladmin, request, queryset):
     headers = ["email", "phone_number", "full_name", "sky_username", "sky_password", "presentations", "rooms"]
     ws.append(headers)
 
-    from accounts.models import generate_sky_password, generate_unique_sky_username
-
     for uid, uinfo in users_map.items():
         user = uinfo['user']
-        if not getattr(user, 'sky_username', None):
-            for _ in range(5):
-                candidate = generate_unique_sky_username()
-                user.sky_username = candidate
-                if not getattr(user, 'sky_password', None):
-                    user.sky_password = generate_sky_password()
-                try:
-                    with transaction.atomic():
-                        user.save()
-                    break
-                except Exception:
-                    user.sky_username = None
-                    continue
-            if not user.sky_username:
-                user.sky_username = f"U{user.id:07d}"[:8]
-                user.sky_password = generate_sky_password()
-                user.save()
-        else:
-            if not getattr(user, 'sky_password', None):
-                user.sky_password = generate_sky_password()
-                user.save()
+        _ensure_user_sky_credentials(user)
 
         presentations_str = ",".join(sorted(uinfo['presentations']))
         rooms_str = ",".join(sorted(uinfo['rooms']))
@@ -190,22 +168,187 @@ def export_presentation_enrollments(modeladmin, request, queryset):
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
     return response
 
+
+def _ensure_user_sky_credentials(user):
+    """Populate and persist missing online room credentials for a participant."""
+    from accounts.models import generate_sky_password, generate_unique_sky_username
+
+    if not getattr(user, 'sky_username', None):
+        for _ in range(5):
+            candidate = generate_unique_sky_username()
+            user.sky_username = candidate
+            if not getattr(user, 'sky_password', None):
+                user.sky_password = generate_sky_password()
+            try:
+                with transaction.atomic():
+                    user.save()
+                break
+            except Exception:
+                user.sky_username = None
+                continue
+        if not user.sky_username:
+            user.sky_username = f"U{user.id:07d}"[:8]
+            user.sky_password = generate_sky_password()
+            user.save()
+    elif not getattr(user, 'sky_password', None):
+        user.sky_password = generate_sky_password()
+        user.save()
+
+
+def _resolve_dashboard_url(presentations):
+    """Return the event dashboard URL if all presentations share one, else the SSC dashboard."""
+    landing_urls = {
+        pres.event.landing_url.rstrip('/')
+        for pres in presentations
+        if getattr(pres, 'event', None) and getattr(pres.event, 'landing_url', None)
+    }
+    if len(landing_urls) == 1:
+        return f"{next(iter(landing_urls))}/dashboard"
+    base_url = getattr(settings, 'FRONTEND_URL', 'https://ceit-ssc.ir') or 'https://ceit-ssc.ir'
+    return f"{base_url.rstrip('/')}/dashboard"
+
+
+def _build_presentation_reminder_text(
+    recipient_name,
+    pres_items,
+    multiple_presentations,
+    show_dashboard_link_notice,
+    dashboard_url,
+    show_credentials,
+    sky_username,
+    sky_password,
+):
+    """Build plain-text fallback content matching the HTML reminder email."""
+    greeting = f"سلام {recipient_name}،" if recipient_name else "سلام!"
+    lines = [greeting, ""]
+    for item in pres_items:
+        lines.append(f"- {item['title']} ({item['datetime']})")
+        if item['location'] and not item['is_online']:
+            lines.append(f"  مکان برگزاری: {item['location']}")
+        if not multiple_presentations and item['online_link']:
+            lines.append(f"  لینک اتاق آنلاین: {item['online_link']}")
+
+    if show_dashboard_link_notice:
+        lines.extend([
+            "",
+            f"لینک ورود به هر ارائه را می‌توانید در داشبورد کاربری خود مشاهده کنید: {dashboard_url}",
+        ])
+
+    if show_credentials:
+        lines.extend([
+            "",
+            "اطلاعات ورود به اتاق آنلاین:",
+            f"نام کاربری: {sky_username}",
+            f"رمز عبور: {sky_password}",
+        ])
+
+    lines.extend(["", "انجمن علمی دانشکده مهندسی کامپیوتر امیرکبیر | https://ceit-ssc.ir"])
+    return "\n".join(lines)
+
+
 @admin.action(description='Send reminder email to presentation participants')
 def send_presentation_reminder(modeladmin, request, queryset):
-    total = 0
-    for pres in queryset:
-        qs = pres.enrollments.filter(status=PresentationEnrollment.STATUS_COMPLETED_OR_FREE)
-        emails = list(qs.values_list('user__email', flat=True))
-        if not emails:
+    selected_presentations = list(
+        queryset.select_related('event').order_by('start_time', 'title')
+    )
+    if not selected_presentations:
+        modeladmin.message_user(
+            request,
+            "No presentations selected.",
+            level=messages.WARNING,
+        )
+        return
+
+    multiple_presentations = len(selected_presentations) > 1
+    enrollments = (
+        PresentationEnrollment.objects.filter(
+            presentation__in=selected_presentations,
+            status=PresentationEnrollment.STATUS_COMPLETED_OR_FREE,
+        )
+        .select_related('user', 'presentation', 'presentation__event')
+        .order_by('presentation__start_time', 'presentation__title')
+    )
+
+    users_map = {}
+    for enrollment in enrollments:
+        user = enrollment.user
+        pres = enrollment.presentation
+        if not user or not user.email or not pres:
             continue
-        html = render_to_string('reminder.html', {
-            'object': pres,
-            'object_datetime': _format_datetime(pres.start_time),
-            'object_location': pres.online_link if pres.is_online else pres.location or '',
+        entry = users_map.setdefault(user.id, {
+            'user': user,
+            'presentations': [],
+            'seen_pres_ids': set(),
         })
-        subject = f'یادآوری ارائه: {pres.title}'
-        send_email_async_task(subject, emails, text_content='', html_content=html)
-        total += len(emails)
+        if pres.id not in entry['seen_pres_ids']:
+            entry['seen_pres_ids'].add(pres.id)
+            entry['presentations'].append(pres)
+
+    if not users_map:
+        modeladmin.message_user(
+            request,
+            "No completed enrollments found for the selected presentations.",
+            level=messages.WARNING,
+        )
+        return
+
+    total = 0
+    for entry in users_map.values():
+        user = entry['user']
+        user_presentations = entry['presentations']
+        has_online_link = any(bool(pres.online_link) for pres in user_presentations)
+        show_dashboard_link_notice = multiple_presentations and has_online_link
+        show_credentials = has_online_link
+
+        if show_credentials:
+            _ensure_user_sky_credentials(user)
+
+        pres_items = [
+            {
+                'title': pres.title,
+                'event_title': pres.event.title if pres.event else '',
+                'datetime': _format_datetime(pres.start_time),
+                'is_online': pres.is_online,
+                'online_link': pres.online_link or '',
+                'location': pres.location or '',
+            }
+            for pres in user_presentations
+        ]
+
+        recipient_name = user.get_full_name() or user.first_name or ''
+        dashboard_url = _resolve_dashboard_url(user_presentations)
+        sky_username = user.sky_username or ''
+        sky_password = user.sky_password or ''
+
+        context = {
+            'recipient_name': recipient_name,
+            'multiple_presentations': multiple_presentations,
+            'presentations': pres_items,
+            'show_dashboard_link_notice': show_dashboard_link_notice,
+            'dashboard_url': dashboard_url,
+            'show_credentials': show_credentials,
+            'sky_username': sky_username,
+            'sky_password': sky_password,
+        }
+        html = render_to_string('reminder.html', context)
+        text_content = _build_presentation_reminder_text(
+            recipient_name=recipient_name,
+            pres_items=pres_items,
+            multiple_presentations=multiple_presentations,
+            show_dashboard_link_notice=show_dashboard_link_notice,
+            dashboard_url=dashboard_url,
+            show_credentials=show_credentials,
+            sky_username=sky_username,
+            sky_password=sky_password,
+        )
+        subject = (
+            'یادآوری ارائه‌های شما'
+            if multiple_presentations
+            else f'یادآوری ارائه: {user_presentations[0].title}'
+        )
+        send_email_async_task(subject, [user.email], text_content=text_content, html_content=html)
+        total += 1
+
     messages.success(request, f'{total} reminder emails sent.')
 
 @admin.action(description='Send warning email to presentation participants')

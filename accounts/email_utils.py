@@ -4,8 +4,10 @@ import random
 import smtplib
 import socket
 import time
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from pathlib import Path
 from ssl import create_default_context
 
 from django.conf import settings
@@ -27,12 +29,35 @@ TRANSIENT_EXCEPTIONS = (
 )
 
 
+def _resolve_inline_images(html_content):
+    """Return inline CID image paths referenced by the HTML email body."""
+    if not html_content or "cid:ssc_logo" not in html_content:
+        return {}
+    logo_path = Path(settings.BASE_DIR) / "static" / "email" / "ssc-logo.png"
+    if logo_path.is_file():
+        return {"ssc_logo": logo_path}
+    return {}
+
+
+def _build_mime_images(inline_images):
+    """Read and build inline MIMEImage parts keyed by Content-ID."""
+    parts = []
+    for cid, image_path in (inline_images or {}).items():
+        data = Path(image_path).read_bytes()
+        img = MIMEImage(data, _subtype="png")
+        img.add_header("Content-ID", f"<{cid}>")
+        img.add_header("Content-Disposition", "inline", filename=Path(image_path).name)
+        parts.append(img)
+    return parts
+
+
 def _send_liara_email(
     subject,
     recipient_list,
     text_content,
     html_content=None,
     timeout=15,
+    inline_images=None,
 ):
     """Directly sends via Liara using port 465 (SSL) or 587 (STARTTLS)."""
     liara_host = getattr(settings, "MAIL_HOST", "smtp.c1.liara.email")
@@ -48,17 +73,27 @@ def _send_liara_email(
         raise ValueError("Liara MAIL_USER or MAIL_PASSWORD is not set.")
 
     context = create_default_context()
+    resolved_images = inline_images if inline_images is not None else _resolve_inline_images(html_content)
 
     # Build the MIME message
     def create_mime_message(to_email):
-        msg = MIMEMultipart("alternative")
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(text_content, "plain", "utf-8"))
+        if html_content:
+            alt.attach(MIMEText(html_content, "html", "utf-8"))
+
+        if resolved_images:
+            msg = MIMEMultipart("related")
+            msg.attach(alt)
+            for img in _build_mime_images(resolved_images):
+                msg.attach(img)
+        else:
+            msg = alt
+
         msg["From"] = f"{liara_from_name} <{liara_from_address}>"
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.add_header("x-liara-tag", "transactional")
-        msg.attach(MIMEText(text_content, "plain", "utf-8"))
-        if html_content:
-            msg.attach(MIMEText(html_content, "html", "utf-8"))
         return msg
 
     # Port 465 -> Implicit SSL
@@ -161,6 +196,7 @@ def _send_email_blocking(
                     fail_silently=False,
                 )
 
+                resolved_images = _resolve_inline_images(html_content)
                 msg = EmailMultiAlternatives(
                     subject=subject,
                     body=text_content,
@@ -170,6 +206,10 @@ def _send_email_blocking(
                 )
                 if html_content:
                     msg.attach_alternative(html_content, "text/html")
+                if resolved_images:
+                    msg.mixed_subtype = "related"
+                    for img in _build_mime_images(resolved_images):
+                        msg.attach(img)
 
                 sent_count = msg.send()
                 if sent_count:
