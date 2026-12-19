@@ -1,3 +1,4 @@
+from io import BytesIO
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -5,8 +6,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.messages.storage.fallback import FallbackStorage
 from django.test import RequestFactory, TestCase
 from django.utils import timezone
+from openpyxl import load_workbook
 
-from .admin import PresentationAdmin, send_presentation_reminder
+from .admin import PresentationAdmin, export_presentation_enrollments, send_presentation_reminder
 from .models import Event, Presentation, PresentationEnrollment, SoloCompetition
 
 
@@ -151,3 +153,36 @@ class PresentationReminderEmailTests(TestCase):
         })
         self.assertIn("مسابقه برنامه‌نویسی", html)
         self.assertIn("2026/12/19 18:00", html)
+
+    def test_export_presentation_enrollments_matches_skyroom_template(self):
+        self.participant.phone_number = "09120000000"
+        self.participant.save()
+        PresentationEnrollment.objects.create(
+            user=self.participant,
+            presentation=self.online_pres,
+            status=PresentationEnrollment.STATUS_COMPLETED_OR_FREE,
+        )
+        qs = Presentation.objects.filter(pk=self.online_pres.pk)
+        response = export_presentation_enrollments(
+            PresentationAdmin(Presentation, None), self._make_request(), qs
+        )
+        self.assertEqual(response.status_code, 200)
+        wb = load_workbook(BytesIO(response.content))
+        self.assertEqual(wb.sheetnames, ["Sheet1"])
+        ws = wb["Sheet1"]
+        rows = list(ws.iter_rows(values_only=True))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            rows[0],
+            (
+                "SSC12345",
+                "PASS9876",
+                "علی رضایی",
+                "web-future",
+                "normal",
+                "student@aut.ac.ir",
+                "9120000000",
+                "علی",
+                "رضایی",
+            ),
+        )

@@ -84,6 +84,18 @@ def _format_datetime(dt):
     return local_dt.strftime('%Y/%m/%d %H:%M')
 
 
+def _normalize_skyroom_phone(phone):
+    """Format Iranian phone numbers as 10-digit strings (e.g. 9120000000) for Skyroom import."""
+    if not phone:
+        return ""
+    digits = re.sub(r'\D', '', str(phone))
+    if digits.startswith('98') and len(digits) == 12:
+        digits = digits[2:]
+    if digits.startswith('0'):
+        digits = digits[1:]
+    return digits
+
+
 @admin.action(description='Export presentation participants to Excel (.xlsx)')
 def export_presentation_enrollments(modeladmin, request, queryset):
     TARGET_STATUS = PresentationEnrollment.STATUS_COMPLETED_OR_FREE
@@ -111,14 +123,12 @@ def export_presentation_enrollments(modeladmin, request, queryset):
         uinfo = users_map.setdefault(user.id, {
             'user': user,
             'email': user.email or "",
-            'phone_number': getattr(user, 'phone_number', '') or "",
+            'phone_number': _normalize_skyroom_phone(getattr(user, 'phone_number', '')),
             'full_name': (user.get_full_name() or (user.first_name or getattr(user, 'username', '') or user.email)),
-            'presentations': set(),
-            'rooms': set()
+            'rooms': set(),
         })
         pres = en.presentation
         if pres:
-            uinfo['presentations'].add(pres.title)
             room = extract_room_from_link(getattr(pres, 'online_link', None))
             if room:
                 uinfo['rooms'].add(room)
@@ -129,30 +139,29 @@ def export_presentation_enrollments(modeladmin, request, queryset):
 
     wb = Workbook()
     ws = wb.active
-    ws.title = "Participants"
-    headers = ["email", "phone_number", "full_name", "sky_username", "sky_password", "presentations", "rooms"]
-    ws.append(headers)
+    ws.title = "Sheet1"
+    ws.views.sheetView[0].rightToLeft = True
 
-    for uid, uinfo in users_map.items():
+    for uinfo in users_map.values():
         user = uinfo['user']
         _ensure_user_sky_credentials(user)
 
-        presentations_str = ",".join(sorted(uinfo['presentations']))
         rooms_str = ",".join(sorted(uinfo['rooms']))
 
+        # Columns follow Skyroom users-import-template.xlsx (no header row):
+        # username, password, nickname, rooms, role, email, mobile, first_name, last_name
         row = [
-            user.email or "",
-            getattr(user, 'phone_number', '') or "",
-            uinfo['full_name'],
             user.sky_username or "",
             user.sky_password or "",
-            presentations_str,
-            rooms_str
+            uinfo['full_name'],
+            rooms_str,
+            "normal",
+            user.email or "",
+            uinfo['phone_number'],
+            getattr(user, 'first_name', '') or "",
+            getattr(user, 'last_name', '') or "",
         ]
         ws.append(row)
-
-    ws.append([])
-    ws.append([f"Exported from admin at {datetime.datetime.utcnow().replace(microsecond=0).isoformat()}Z"])
 
     output = BytesIO()
     wb.save(output)
